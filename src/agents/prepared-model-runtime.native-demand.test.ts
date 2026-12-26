@@ -29,14 +29,24 @@ import { createPluginMetadataSnapshotFixture } from "../plugins/plugin-metadata.
 import { createEmptyPluginRegistry } from "../plugins/registry-empty.js";
 import { withPluginRuntimeGenerationScope } from "../plugins/runtime/generation-scope.js";
 import { createPluginRecord } from "../plugins/status.test-helpers.js";
+import { AsyncWorkScope, trackAsyncWork } from "../shared/async-work-scope.js";
 import { createDeferredCore } from "../shared/deferred.js";
 import { createTestGatewayScheduler } from "../test-utils/gateway-scheduler-clock.js";
+import * as modelResolver from "./embedded-agent-runner/model.js";
 import { resolveEmbeddedRunModelSetup } from "./embedded-agent-runner/run/model-setup.js";
-import type { AgentHarnessModelCatalogResult, AgentHarness } from "./harness/types.js";
+import type {
+  AgentHarnessModelCatalogParams,
+  AgentHarnessModelCatalogResult,
+  AgentHarness,
+} from "./harness/types.js";
 import { harnessRegistry, snapshot } from "./model-catalog-fixtures.test-support.js";
 import type { ModelCatalogEntry, ModelCatalogSnapshot } from "./model-catalog.types.js";
+import { prepareModelChoice } from "./model-runtime-choice.js";
 import { loadPreparedModelCatalogSnapshot as loadCatalog } from "./prepared-model-catalog.js";
-import { withPreparedModelRuntimePluginGenerationScope } from "./prepared-model-runtime-generation-scope.js";
+import {
+  scopePreparedModelRuntimeLease,
+  withPreparedModelRuntimePluginGenerationScope,
+} from "./prepared-model-runtime-generation-scope.js";
 import {
   acquirePreparedModelRuntimeSnapshot,
   loadPublishedGatewayReplyDispatchRuntime,
@@ -62,7 +72,17 @@ beforeEach(() => {
 
 function installHarnesses(
   ...harnesses: (Pick<AgentHarness, "id" | "loadModelCatalog"> &
-    Partial<Pick<AgentHarness, "label" | "authBootstrap" | "readModelCatalogReadiness">>)[]
+    Partial<
+      Pick<
+        AgentHarness,
+        | "label"
+        | "authBootstrap"
+        | "autoSelection"
+        | "readModelCatalogReadiness"
+        | "modelCatalogProviderIds"
+        | "isolatedModelCatalogLookup"
+      >
+    >)[]
 ) {
   mocks.loadAgentRuntimePluginRegistryHandle.mockImplementation(() => {
     const registry = createEmptyPluginRegistry();
@@ -218,6 +238,105 @@ it("serves published models while native discovery outlives the requesting scope
     release.resolve();
     vi.useRealTimers();
     await Promise.allSettled(requests);
+  }
+});
+
+it("publishes an isolated spawn lookup after the borrowed turn drains", async ({ signal }) => {
+  const provider = "private-native";
+  const model = nativeModel(provider, "listed", provider);
+  const raw = `${provider}/${model.id}`;
+  const config = nativeConfig(raw, {});
+  const started = createDeferredCore();
+  const release = createDeferredCore();
+  const instance = createOwnedTestInstance(provider);
+  const invocation = new PluginInvocationScope(instance.owner!.registry!, [instance]);
+  const work = new AsyncWorkScope();
+  const loadNative = vi.fn(() =>
+    trackAsyncWork(async () => {
+      started.resolve();
+      await release.promise;
+      return instance.run(() => [model]);
+    }),
+  );
+  installHarnesses({
+    id: provider,
+    authBootstrap: "harness",
+    autoSelection: { providerIds: [provider] },
+    modelCatalogProviderIds: [provider],
+    isolatedModelCatalogLookup: true,
+    loadModelCatalog: loadNative,
+  });
+  setRuntimeConfigSnapshot(config);
+  await publish(config);
+  const input = fixture.agentInput("pro", config);
+  await using lease = scopePreparedModelRuntimeLease(
+    await acquirePreparedModelRuntimeSnapshot(input),
+  );
+  const owner = lease.snapshot;
+  const unresolved = {
+    ...owner.createStores(),
+    error: "The registry has no entry for this selection.",
+    failureReason: "unknown-model" as const,
+  };
+  const resolve = vi.spyOn(modelResolver, "resolveModelAsync").mockResolvedValueOnce(unresolved);
+  const choose = (callerSignal?: AbortSignal) =>
+    prepareModelChoice({
+      cfg: config,
+      agentId: "pro",
+      workspaceDir: owner.workspaceDir,
+      raw,
+      source: "automatic",
+      spawn: { signal: callerSignal },
+    });
+  const published = createDeferredCore();
+  const unsubscribe = registerPreparedModelRuntimePublicationListener((event) => {
+    if (
+      event.phase === "catalog-published" &&
+      owner
+        .readFullModelCatalog?.()
+        ?.entries.some((entry) => entry.nativeRuntime === provider && entry.id === model.id)
+    ) {
+      published.resolve();
+    }
+  });
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  const choice = work.run(() => invocation.run(() => lease.run(() => choose(work.signal))));
+  try {
+    await withinTest(
+      Promise.race([
+        started.promise,
+        choice.then((result) => {
+          throw new Error(`Spawn returned before discovery: ${JSON.stringify(result)}`);
+        }),
+      ]),
+      signal,
+    );
+    await vi.advanceTimersByTimeAsync(5_000);
+    await expect(choice).resolves.toMatchObject({
+      kind: "unavailable",
+      error: expect.stringContaining("still loading"),
+    });
+    await lease[Symbol.asyncDispose]();
+    invocation.release();
+    expect(work.hasPendingWork).toBe(false);
+    await work.drain();
+    expect(work.signal.aborted).toBe(true);
+    release.resolve();
+    await withinTest(published.promise, signal);
+    expect(owner.readFullModelCatalog?.()?.entries).toContainEqual(expect.objectContaining(model));
+    await expect(choose()).resolves.toMatchObject({
+      kind: "resolved",
+      ref: { provider, model: model.id },
+    });
+    expect(loadNative).toHaveBeenCalledOnce();
+  } finally {
+    release.resolve();
+    unsubscribe();
+    invocation.release();
+    vi.useRealTimers();
+    await work.drain();
+    await Promise.allSettled([choice]);
+    resolve.mockRestore();
   }
 });
 
@@ -846,6 +965,65 @@ describe("native selection authority", () => {
     expect(recovered.providerOutcomes?.filter(({ provider }) => provider === a.provider)).toEqual([
       ready,
     ]);
+  });
+  it("leaves the owner untouched on an isolation decline and shares subsequent background work", async () => {
+    const model = {
+      provider: "private-native",
+      id: "listed",
+      name: "Listed",
+      nativeRuntime: "private-native",
+    };
+    const inspect =
+      vi.fn<(input: AgentHarnessModelCatalogParams) => Promise<AgentHarnessModelCatalogResult>>();
+    inspect.mockResolvedValueOnce({ entries: [], isolatedLookup: "declined" });
+    installHarnesses({
+      id: model.nativeRuntime,
+      modelCatalogProviderIds: [model.provider],
+      isolatedModelCatalogLookup: true,
+      loadModelCatalog: inspect,
+    });
+    const config: OpenClawConfig = { agents: { entries: { pro: {} } } };
+    const owner = await publishPreparedModelRuntimeSnapshot(
+      {
+        config,
+        agentId: "pro",
+        agentDir: fixture.state.agentDir("pro"),
+      },
+      { catalogMode: "static", provenance: "standalone" },
+    );
+    const selection = { ...nativeSelection(model), isolatedLookup: true as const };
+    const before = owner.readFullModelCatalog!();
+    const listener = vi.fn();
+    const unsubscribe = registerPreparedModelRuntimePublicationListener(listener);
+    try {
+      await expect(owner.loadNativeModelCatalog!(selection)).rejects.toMatchObject({
+        reason: "declined",
+      });
+      expect(owner.readFullModelCatalog!()).toBe(before);
+      expect(listener).not.toHaveBeenCalled();
+      const probe = holdDiscovery(() => [model]);
+      inspect.mockImplementation(probe.load);
+      const background = owner.loadNativeModelCatalog!(selection);
+      await probe.entered;
+      const retry = owner.loadNativeModelCatalog!({
+        ...selection,
+        modelId: "another-unlisted-model",
+      });
+      probe.release();
+      const [first, second] = await Promise.all([background, retry]);
+      expect(second).toBe(first);
+      expectCatalogModels(owner.readFullModelCatalog!()!.entries, model);
+      expect(inspect).toHaveBeenCalledTimes(2);
+      expect(inspect).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          agentId: "pro",
+          providerIds: [model.provider],
+          isolatedLookup: true,
+        }),
+      );
+    } finally {
+      unsubscribe();
+    }
   });
   it("rejects native readiness that retires its owner after queue", async () => {
     const { owner, b, loadB } = await pickerFixture(true, true);

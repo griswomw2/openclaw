@@ -46,6 +46,7 @@ export type PreparedNativeModelSelection = {
   provider: string;
   modelId: string;
   runtime: string;
+  isolatedLookup?: true;
 };
 
 export type PreparedModelRuntimeResourceClaim = { release: () => Promise<void> };

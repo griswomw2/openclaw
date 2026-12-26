@@ -332,14 +332,19 @@ export async function maybeSpawnVisibleSession(
     modelOverride,
     thinkingOverrideRaw,
     workspaceDir: spawnedWorkspaceDir,
+    signal: params.options?.signal,
+    nativeLookupForbidden: childRuntimeSandboxed
+      ? "A sandboxed child cannot use this host-native runtime. Choose a sandbox-compatible model for the child."
+      : undefined,
     inheritedModel:
       targetAgentId === requesterAgentId
         ? (params.options?.requesterModel ??
           resolveRequesterPreferences({ cfg, requesterAgentId, requesterEntry }).model)
         : undefined,
   });
+  assertActive();
   if (modelPlan.status === "error") {
-    return { status: "error", error: modelPlan.error };
+    return { status: modelPlan.forbidden ? "forbidden" : "error", error: modelPlan.error };
   }
   const { resolvedModel, inheritedModel, initialSessionPatch } = modelPlan;
   const cyberAccessProgram = resolveSubagentCyberAccessProgram({

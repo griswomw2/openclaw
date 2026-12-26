@@ -34,6 +34,7 @@ import type {
   PreparedNativeModelSelection,
 } from "../prepared-model-runtime.types.js";
 import { resolveDefaultAgentWorkspaceDir } from "../workspace-default-path.js";
+import { IsolatedCatalogLookupUnavailableError } from "./isolated-catalog-lookup.js";
 import { resolveAgentHarnessPolicy } from "./policy.js";
 import { getRegisteredAgentHarness } from "./registry.js";
 import type { AgentHarnessModelCatalogParams, AgentHarnessModelCatalogResult } from "./types.js";
@@ -187,7 +188,9 @@ export async function augmentModelCatalogWithAgentHarness(params: {
       ? (provider: string) =>
           requestedProviderIds.some((id) => normalizeProvider(id) === normalizeProvider(provider))
       : undefined);
+  const isolatedLookup = params.nativeSelection?.isolatedLookup;
   let discovered = false;
+  let attempted = false;
   for (const [runtime, providers] of runtimeProviders) {
     const harness = withPluginRuntimeRegistryScope(
       pluginRegistry,
@@ -195,6 +198,9 @@ export async function augmentModelCatalogWithAgentHarness(params: {
     );
     if (!harness?.loadModelCatalog) {
       continue;
+    }
+    if (isolatedLookup && !harness.isolatedModelCatalogLookup) {
+      throw new IsolatedCatalogLookupUnavailableError("declined");
     }
     const discoveryProviders =
       harness.modelCatalogProviderIds ?? (params.requireProviderOwnership ? [] : [...providers]);
@@ -210,13 +216,16 @@ export async function augmentModelCatalogWithAgentHarness(params: {
     ) {
       continue;
     }
-    for (const provider of scopedProviders) {
-      params.onDiscoveryStarted?.(provider);
+    if (!isolatedLookup) {
+      for (const provider of scopedProviders) {
+        params.onDiscoveryStarted?.(provider);
+      }
     }
     const outsideScope = ({ provider }: { provider: string }) =>
       includesProvider !== undefined && !includesProvider(provider);
     let listedRows: readonly ModelCatalogEntry[];
     let outcomes: readonly ProviderCatalogOutcome[] = [];
+    attempted = true;
     try {
       const loaded = await harness.loadModelCatalog({
         config: params.observationConfig ?? params.cfg,
@@ -225,10 +234,14 @@ export async function augmentModelCatalogWithAgentHarness(params: {
         workspaceDir: params.workspaceDir,
         configuredModelRefs,
         ...(requestedProviderIds ? { providerIds: requestedProviderIds } : {}),
+        ...(isolatedLookup ? { isolatedLookup } : {}),
       });
       if (isCatalogRowList(loaded)) {
         listedRows = loaded;
       } else {
+        if (isolatedLookup && loaded.isolatedLookup) {
+          throw new IsolatedCatalogLookupUnavailableError(loaded.isolatedLookup);
+        }
         listedRows = loaded.entries;
         outcomes = copyProviderCatalogOutcomes(loaded);
         for (const outcome of outcomes) {
@@ -236,6 +249,9 @@ export async function augmentModelCatalogWithAgentHarness(params: {
         }
       }
     } catch (error) {
+      if (error instanceof IsolatedCatalogLookupUnavailableError) {
+        throw error;
+      }
       const failedProviders = new Set(
         [
           ...scopedProviders,
@@ -322,6 +338,9 @@ export async function augmentModelCatalogWithAgentHarness(params: {
     result.routeVariants = dedupeByKey([...rows, ...retainedVariants], (entry) =>
       modelCatalogRouteVariantKey(entry, variantKeyOf(entry)),
     );
+  }
+  if (isolatedLookup && !attempted) {
+    throw new IsolatedCatalogLookupUnavailableError("runtime-unavailable");
   }
   if (discovered) {
     params.onDiscoveryCompleted?.(completedRows);

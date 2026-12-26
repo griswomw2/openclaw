@@ -225,6 +225,13 @@ console.log(fs.readdirSync(dir).sort().join("\\n"));
   ])("launches %s unchanged", async (_, version, configured) => {
     await installRecordingAgy(version);
     const command = configured ? [cli, "acp", "--verbose"] : [cli, "acp"];
+    const before = await fs.readdir(userDir());
+    const inspect = vi.fn(async () => "launched");
+    await expect(withAgyThrowawayGeminiDir({ command }, inspect, () => "declined")).resolves.toBe(
+      "declined",
+    );
+    expect(inspect).not.toHaveBeenCalled();
+    expect(await fs.readdir(userDir())).toEqual(before);
     await expect(probe(command)).resolves.toMatchObject({ used: command });
   });
 });

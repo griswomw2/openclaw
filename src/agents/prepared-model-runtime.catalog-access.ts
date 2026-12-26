@@ -1,6 +1,9 @@
 import pLimit from "p-limit";
 import { withRemoteModelCatalogSnapshot } from "../model-catalog/remote-overlay.js";
+import { runOutsidePluginRuntimeGenerationScope } from "../plugins/runtime/generation-scope.js";
+import { runOutsideAsyncWorkScope } from "../shared/async-work-scope.js";
 import { createPreparedRuntimeAuthProfileUsageReader } from "./auth-profiles/runtime-snapshots.js";
+import { IsolatedCatalogLookupUnavailableError } from "./harness/isolated-catalog-lookup.js";
 import {
   augmentPreparedModelCatalogWithAgentHarness,
   isPreparedNativeModelCatalogReady,
@@ -14,7 +17,10 @@ import {
   setPreparedModelFullCatalogAuth,
   type PreparedModelCatalogAuth,
 } from "./prepared-model-runtime-auth.js";
-import { getPreparedModelRuntimeBorrowedSnapshot } from "./prepared-model-runtime-generation-scope.js";
+import {
+  getPreparedModelRuntimeBorrowedSnapshot,
+  runOutsidePreparedModelRuntimePluginGenerationScope,
+} from "./prepared-model-runtime-generation-scope.js";
 import { readCapturedPreparedModelRuntimeCatalog } from "./prepared-model-runtime.capture.js";
 import {
   coversCatalogAcquisition,
@@ -153,6 +159,7 @@ export function createPersistentModelCatalogAccess(
   };
   let pending: PendingCatalogAcquisition | undefined;
   let nativePending: Promise<ModelCatalogSnapshot> | undefined;
+  const isolatedNativePending = new Map<string, Promise<ModelCatalogSnapshot>>();
   const assertCurrent = () =>
     assertPreparedModelRuntimeInputCurrent(params.agentFacts.input, params.isCurrent);
   const worker = withRemoteModelCatalogSnapshot(params.pluginGeneration.remoteCatalog, () =>
@@ -400,9 +407,17 @@ export function createPersistentModelCatalogAccess(
     refresh = false,
     requireProviderOwnership?: boolean,
   ): Promise<ModelCatalogSnapshot> => {
-    const captured = selection
-      ? getPreparedModelRuntimeBorrowedSnapshot(params.pluginGeneration)
+    const isolatedKey = selection?.isolatedLookup
+      ? JSON.stringify([selection.runtime, normalizeProvider(selection.provider)])
       : undefined;
+    const running = isolatedKey && isolatedNativePending.get(isolatedKey);
+    if (running) {
+      return running;
+    }
+    const captured =
+      selection && !selection.isolatedLookup
+        ? getPreparedModelRuntimeBorrowedSnapshot(params.pluginGeneration)
+        : undefined;
     const borrowed =
       captured?.loadNativeModelCatalog === loadNativeModelCatalog ? captured : undefined;
     const assertLifetime = capturePreparedModelRuntimeLifetime();
@@ -449,7 +464,9 @@ export function createPersistentModelCatalogAccess(
       if (settledCatalog) {
         return settledCatalog;
       }
-      attempt.setPending([], "native");
+      if (!isolatedKey) {
+        attempt.setPending([], "native");
+      }
       let discoveredProviders: string[] = [];
       let completed = false;
       const failures: Array<{ error: unknown; providers?: readonly string[] }> = [];
@@ -458,7 +475,7 @@ export function createPersistentModelCatalogAccess(
         input,
         providerIds,
         nativeSelection: selection,
-        requireProviderOwnership,
+        requireProviderOwnership: isolatedKey ? true : requireProviderOwnership,
         snapshot: params.isCurrent()
           ? (published.inventory?.catalog ?? params.catalogFacts.modelCatalog)
           : readCatalog(),
@@ -568,15 +585,23 @@ export function createPersistentModelCatalogAccess(
       return published.catalog ?? staticCatalog;
     })
       .catch((error: unknown) => {
-        attempt.failed(error, failedProviders ?? providerIds, "native", published.catalog);
+        if (!(error instanceof IsolatedCatalogLookupUnavailableError)) {
+          attempt.failed(error, failedProviders ?? providerIds, "native", published.catalog);
+        }
         throw error;
       })
       .finally(() => {
+        if (isolatedKey) {
+          isolatedNativePending.delete(isolatedKey);
+        }
         if (nativePending === promise) {
           nativePending = undefined;
         }
       });
     nativePending = promise;
+    if (isolatedKey) {
+      isolatedNativePending.set(isolatedKey, promise);
+    }
     return promise;
   };
 
@@ -746,15 +771,25 @@ export function createPersistentModelCatalogAccess(
     () => (pending ? undefined : published.inventory),
     (options) => acquireCatalog(options, "expiry"),
   );
-  const loadNativeModelCatalog = async (selection?: PreparedNativeModelSelection) =>
-    await retry.waitForDiscovery(
-      acquireNativeCatalog(
-        selection ? [normalizeProvider(selection.provider)] : undefined,
-        selection,
-      ),
-      () => published.catalog ?? staticCatalog,
-      Boolean(selection),
-    );
+  const loadNativeModelCatalog = async (selection?: PreparedNativeModelSelection) => {
+    const load = () =>
+      retry.waitForDiscovery(
+        acquireNativeCatalog(
+          selection ? [normalizeProvider(selection.provider)] : undefined,
+          selection,
+        ),
+        () => published.catalog ?? staticCatalog,
+        Boolean(selection),
+      );
+    // A spawn may stop waiting and end first, so its lookup must not depend on the turn's work or plugin scopes.
+    return await (selection?.isolatedLookup
+      ? runOutsideAsyncWorkScope(() =>
+          runOutsidePreparedModelRuntimePluginGenerationScope(() =>
+            runOutsidePluginRuntimeGenerationScope(load),
+          ),
+        )
+      : load());
+  };
   return {
     accountCatalog,
     initialAuth: currentAuth,

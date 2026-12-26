@@ -200,6 +200,7 @@ export async function withAgyThrowawayGeminiDir<T>(
     agentProcessEnvBlock?: readonly string[];
   },
   run: (command: string[]) => Promise<T>,
+  onUncontained?: () => T,
 ): Promise<T> {
   const [cli = ""] = params.command;
   if (
@@ -214,7 +215,7 @@ export async function withAgyThrowawayGeminiDir<T>(
       ).catch(() => ""),
     )
   ) {
-    return await run([...params.command]);
+    return onUncontained ? onUncontained() : await run([...params.command]);
   }
   const geminiDir = await fs.mkdtemp(
     path.join(resolvePreferredOpenClawTmpDir(), "openclaw-agy-probe-"),
